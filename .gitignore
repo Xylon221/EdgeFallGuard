@@ -1,0 +1,7 @@
+build/
+*.o
+*.a
+models/*.rknn
+.vscode/
+.claude/
+3rdparty/rga/
