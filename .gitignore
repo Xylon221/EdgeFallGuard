@@ -2,6 +2,7 @@ build/
 *.o
 *.a
 models/*.rknn
+output/frames/
 .vscode/
 .claude/
 3rdparty/rga/

@@ -54,6 +54,11 @@ target_link_libraries(camera_test ${OpenCV_LIBS} rknnrt dl)
 target_include_directories(camera_test PRIVATE include
     ${PROJECT_SOURCE_DIR}/3rdparty/librknn_api/include)
 
+add_executable(capture_video tools/capture_video.cpp src/rknn_detector.cpp src/fall_analyzer.cpp)
+target_link_libraries(capture_video ${OpenCV_LIBS} rknnrt dl)
+target_include_directories(capture_video PRIVATE include
+    ${PROJECT_SOURCE_DIR}/3rdparty/librknn_api/include)
+
 install(TARGETS edge_fall_guard DESTINATION bin)
 
 option(BUILD_TESTS "Build unit tests" OFF)
