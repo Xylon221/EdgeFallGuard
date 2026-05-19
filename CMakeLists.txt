@@ -41,6 +41,19 @@ target_link_libraries(edge_fall_guard
     dl
 )
 
+add_executable(inspect_model tools/inspect_model.cpp)
+target_link_libraries(inspect_model rknnrt dl)
+
+add_executable(test_detect tools/test_detect.cpp src/rknn_detector.cpp)
+target_link_libraries(test_detect ${OpenCV_LIBS} rknnrt dl)
+target_include_directories(test_detect PRIVATE include
+    ${PROJECT_SOURCE_DIR}/3rdparty/librknn_api/include)
+
+add_executable(camera_test tools/camera_test.cpp src/rknn_detector.cpp src/fall_analyzer.cpp)
+target_link_libraries(camera_test ${OpenCV_LIBS} rknnrt dl)
+target_include_directories(camera_test PRIVATE include
+    ${PROJECT_SOURCE_DIR}/3rdparty/librknn_api/include)
+
 install(TARGETS edge_fall_guard DESTINATION bin)
 
 option(BUILD_TESTS "Build unit tests" OFF)

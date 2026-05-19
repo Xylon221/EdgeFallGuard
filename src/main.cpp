@@ -22,25 +22,19 @@ struct DetectResult {
     int frame_index;
     int64_t timestamp_us;
     std::vector<PersonBox> persons;
+    cv::Mat frame;  // 原始帧, 供标注用
 };
 
 struct DisplayFrame {
-    cv::Mat frame;
+    cv::Mat frame;  // 已标注 bbox + fall 状态
     bool fallen;
 };
 
 // ===== 性能统计 =====
 struct PerfStats {
-    std::atomic<int> rawQueueDepth{0};
-    std::atomic<int> resultQueueDepth{0};
-    std::atomic<int> displayQueueDepth{0};
     std::atomic<int> totalFramesDetected{0};
     std::atomic<int> totalFallsDetected{0};
     std::atomic<bool> running{true};
-
-    double captureTimeMs  = 0;
-    double detectTimeMs   = 0;
-    double analyzeTimeMs  = 0;
 };
 
 // ===== T1: 摄像头采集线程 =====
@@ -53,30 +47,23 @@ void captureThread(CameraCapture &cam, SafeQueue<FrameData> &rawQueue,
     while (stats.running.load()) {
         FrameData data;
         if (!cam.read(data.frame)) {
-            std::cerr << "[Capture] read failed, stopping." << std::endl;
+            std::cerr << "[Capture] read failed." << std::endl;
             break;
         }
         data.frame_index = idx++;
         data.timestamp_us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::high_resolution_clock::now() - t0).count();
-
-        stats.rawQueueDepth.store(static_cast<int>(rawQueue.size()));
         rawQueue.push(data);
     }
-
-    auto t1 = std::chrono::high_resolution_clock::now();
-    stats.captureTimeMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
     stats.running.store(false);
     std::cout << "[Capture] finished, " << idx << " frames." << std::endl;
 }
 
-// ===== T2: NPU 检测线程 (可 N 个并行) =====
+// ===== T2: NPU 检测线程 =====
 void detectThread(SafeQueue<FrameData> &rawQueue,
                   SafeQueue<DetectResult> &resultQueue,
                   RKNN_Detector &detector, int thread_id, PerfStats &stats) {
     std::cout << "[Detect-" << thread_id << "] started." << std::endl;
-    int local_detected = 0;
-    auto t0 = std::chrono::high_resolution_clock::now();
 
     while (stats.running.load() || !rawQueue.empty()) {
         FrameData data;
@@ -88,28 +75,23 @@ void detectThread(SafeQueue<FrameData> &rawQueue,
         DetectResult res;
         res.frame_index = data.frame_index;
         res.timestamp_us = data.timestamp_us;
+        res.frame = data.frame;  // 保留原始帧
         res.persons = detector.detect(data.frame);
-        local_detected++;
+        stats.totalFramesDetected++;
 
-        stats.resultQueueDepth.store(static_cast<int>(resultQueue.size()));
         resultQueue.push(res);
     }
-
-    auto t1 = std::chrono::high_resolution_clock::now();
-    stats.detectTimeMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    stats.totalFramesDetected += local_detected;
-    std::cout << "[Detect-" << thread_id << "] finished, "
-              << local_detected << " frames." << std::endl;
+    std::cout << "[Detect-" << thread_id << "] finished." << std::endl;
 }
 
-// ===== T3: 跌倒分析线程 =====
+// ===== T3: 跌倒分析 + 标注线程 =====
 void analyzeThread(SafeQueue<DetectResult> &resultQueue,
                    SafeQueue<DisplayFrame> &displayQueue,
                    PerfStats &stats) {
     std::cout << "[Analyze] started." << std::endl;
     FallAnalyzer analyzer;
     int falls = 0;
-    auto t0 = std::chrono::high_resolution_clock::now();
+    int frames_processed = 0;
 
     while (stats.running.load() || !resultQueue.empty()) {
         DetectResult res;
@@ -118,36 +100,56 @@ void analyzeThread(SafeQueue<DetectResult> &resultQueue,
             continue;
         }
 
+        bool fallen = false;
         if (res.persons.empty()) {
             analyzer.update({});
         } else {
             analyzer.update(res.persons);
         }
-        bool fallen = analyzer.getTrack().fallen;
+        fallen = analyzer.getTrack().fallen;
 
-        if (fallen) {
+        if (fallen && frames_processed > 0) {
             falls++;
             stats.totalFallsDetected.store(falls);
             std::cout << "\n  *** FALL DETECTED! (#" << falls << ") ***\n" << std::endl;
         }
 
+        // 标注帧
+        cv::Mat annotated;
+        if (!res.frame.empty()) {
+            annotated = res.frame.clone();
+            for (const auto &p : res.persons) {
+                cv::Scalar color = fallen ? cv::Scalar(0, 0, 255) : cv::Scalar(0, 255, 0);
+                cv::rectangle(annotated, p.bbox, color, 2);
+                char label[64];
+                snprintf(label, sizeof(label), "person %.2f", p.confidence);
+                cv::putText(annotated, label,
+                            cv::Point(p.bbox.x, std::max(0, p.bbox.y - 5)),
+                            cv::FONT_HERSHEY_SIMPLEX, 0.4, color, 1);
+            }
+            if (fallen) {
+                cv::putText(annotated, "FALL DETECTED!",
+                            cv::Point(10, 30),
+                            cv::FONT_HERSHEY_SIMPLEX, 1.0,
+                            cv::Scalar(0, 0, 255), 2);
+            }
+        }
+
         DisplayFrame df;
-        df.frame = cv::Mat();
-        // 不在此线程画框，交给显示线程
+        df.frame = annotated;
         df.fallen = fallen;
-
-        stats.displayQueueDepth.store(static_cast<int>(displayQueue.size()));
         displayQueue.push(df);
+        frames_processed++;
     }
-
-    auto t1 = std::chrono::high_resolution_clock::now();
-    stats.analyzeTimeMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    std::cout << "[Analyze] finished, " << falls << " falls detected." << std::endl;
+    std::cout << "[Analyze] finished, " << falls << " falls in "
+              << frames_processed << " frames." << std::endl;
 }
 
 // ===== T4: 显示线程 =====
 void displayThread(SafeQueue<DisplayFrame> &displayQueue, PerfStats &stats) {
-    std::cout << "[Display] started." << std::endl;
+    std::cout << "[Display] started. Press ESC to quit." << std::endl;
+
+    bool window_created = false;
 
     while (stats.running.load() || !displayQueue.empty()) {
         DisplayFrame df;
@@ -156,14 +158,20 @@ void displayThread(SafeQueue<DisplayFrame> &displayQueue, PerfStats &stats) {
             continue;
         }
 
-        // 显示状态文本
-        if (df.fallen) {
-            std::cout << "\a";  // 终端响铃
+        if (!df.frame.empty()) {
+            if (!window_created) {
+                cv::namedWindow("EdgeFallGuard", cv::WINDOW_NORMAL);
+                window_created = true;
+            }
+            cv::imshow("EdgeFallGuard", df.frame);
+
+            if (df.fallen) {
+                std::cout << "\a" << std::flush;  // 终端响铃
+            }
         }
 
-        // 按 ESC 可退出
         int key = cv::waitKey(1);
-        if (key == 27) {
+        if (key == 27) {  // ESC
             stats.running.store(false);
             break;
         }
@@ -173,25 +181,22 @@ void displayThread(SafeQueue<DisplayFrame> &displayQueue, PerfStats &stats) {
     std::cout << "[Display] finished." << std::endl;
 }
 
-// ===== 用法 =====
 void printUsage(const char *prog) {
     std::cout << "Usage: " << prog << " [options]\n"
               << "Options:\n"
               << "  -d N       Camera device index (default: 0)\n"
-              << "  -m PATH    RKNN model path (default: models/yolov5n_person.rknn)\n"
+              << "  -m PATH    RKNN model path (default: models/yolov5s_person.rknn)\n"
               << "  -t N       Detection threads (default: 1)\n"
               << "  -h         Show this help\n"
               << std::endl;
 }
 
-// ===== 主函数 =====
 int main(int argc, char *argv[]) {
-    std::cout << "EdgeFallGuard v1.0 — Elderly Fall Detection\n";
-    std::cout << "============================================\n";
+    std::cout << "EdgeFallGuard v1.0\n";
+    std::cout << "==================\n";
 
-    // 解析命令行参数
     int cam_index = 0;
-    std::string model_path = "models/yolov5n_person.rknn";
+    std::string model_path = "models/yolov5s_person.rknn";
     int detect_threads = 1;
 
     for (int i = 1; i < argc; i++) {
@@ -232,18 +237,12 @@ int main(int argc, char *argv[]) {
     SafeQueue<DisplayFrame> displayQueue;
     PerfStats stats;
 
-    // ---- 创建窗口 ----
-    cv::namedWindow("EdgeFallGuard", cv::WINDOW_NORMAL);
-    cv::resizeWindow("EdgeFallGuard", cam.getWidth(), cam.getHeight());
-
     // ---- 启动流水线 ----
     auto t_total = std::chrono::high_resolution_clock::now();
 
-    // T1
     std::thread t_capture(captureThread, std::ref(cam),
                           std::ref(rawQueue), std::ref(stats));
 
-    // T2 (可多个)
     std::vector<std::thread> detectors;
     for (int i = 0; i < detect_threads; i++) {
         detectors.emplace_back(detectThread,
@@ -251,20 +250,18 @@ int main(int argc, char *argv[]) {
                                std::ref(detector), i, std::ref(stats));
     }
 
-    // T3
     std::thread t_analyze(analyzeThread,
                           std::ref(resultQueue), std::ref(displayQueue),
                           std::ref(stats));
 
-    // T4
     std::thread t_display(displayThread,
                           std::ref(displayQueue), std::ref(stats));
 
-    // ---- 等待 T4 结束 (用户按 ESC 或 fall 停止) ----
+    // 等待显示线程结束 (用户按 ESC)
     t_display.join();
     stats.running.store(false);
 
-    // ---- 等待其余线程结束 ----
+    // 等待其他线程
     t_capture.join();
     for (auto &t : detectors) t.join();
     t_analyze.join();
@@ -281,13 +278,11 @@ int main(int argc, char *argv[]) {
     std::cout << "\n========================================================\n";
     std::cout << "              Performance Report\n";
     std::cout << "========================================================\n";
-    std::cout << "  Total frames detected: " << frames << "\n";
-    std::cout << "  Falls detected:        " << falls << "\n";
-    std::cout << "  Detect threads:        " << detect_threads << "\n";
-    std::cout << "--------------------------------------------------------\n";
-    std::cout << "  Total time:            " << totalMs << " ms\n";
-    if (frames > 0) {
-        std::cout << "  Avg FPS:               " << (frames / totalMs * 1000.0) << "\n";
+    std::cout << "  Frames detected:  " << frames << "\n";
+    std::cout << "  Falls detected:   " << falls << "\n";
+    std::cout << "  Total time:       " << totalMs << " ms\n";
+    if (frames > 0 && totalMs > 0) {
+        std::cout << "  Avg FPS:          " << (frames / totalMs * 1000.0) << "\n";
     }
     std::cout << "========================================================\n\n";
 
